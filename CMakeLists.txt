@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.13)
 project(bun C CXX)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(OOZ_BUILD_BUN "Build Bun library and utilities" ON)
@@ -79,7 +79,7 @@ if (OOZ_BUILD_BUN)
     endif()
 
     add_library(libbun SHARED  "bun.cpp" "bun.h")
-    target_compile_definitions(libbun PUBLIC BUN_DYNAMIC)
+    target_compile_definitions(libbun PUBLIC BUN_DYNAMIC _CRT_SECURE_NO_WARNINGS)
     target_compile_definitions(libbun PRIVATE BUN_BUILD_DLL)
     target_include_directories(libbun INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(libbun PUBLIC bunutil)

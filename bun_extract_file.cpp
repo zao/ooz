@@ -7,6 +7,7 @@
 #include <iostream>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -31,6 +32,10 @@ struct fs_node {
   void record_file_path(std::string_view path);
   void create_directories(std::filesystem::path const &base) const;
 };
+
+bool off_platform_bundle_name(std::string_view name) {
+    return name.starts_with("ShadersAGC") || name.starts_with("ShadersXS") || name.starts_with("ShadersMetal");
+}
 
 int main(int argc, char *argv[]) {
   std::error_code ec;
@@ -116,7 +121,7 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  BunIndex *idx = BunIndexOpen(bun, borrow_vfs(vfs), ggpk_or_steam_dir.string().c_str());
+  BunIndex *idx = BunIndexOpen(bun, borrow_vfs(vfs), ggpk_or_steam_dir.string().c_str(), true);
   if (!idx) {
     fprintf(stderr, "Could not open index\n");
     return 1;
@@ -297,18 +302,25 @@ int main(int argc, char *argv[]) {
   size_t extracted = 0;
   size_t missed = 0;
   for (auto &[bundle_id, parts] : bundle_parts_to_extract) {
-    std::vector<uint8_t> bundle_data;
     auto bundle_mem = BunIndexExtractBundle(idx, bundle_id);
     if (!bundle_mem) {
       missed += parts.size();
       char const *name;
       uint32_t cb;
       BunIndexBundleInfo(idx, bundle_id, &name, &cb);
-      fprintf(stderr, "Could not open bundle \"%s\", missing %zu files.\n", name, parts.size());
+      if (!off_platform_bundle_name(name)) {
+        fprintf(stderr, "Could not open bundle \"%s\", missing %zu files.\n", name, parts.size());
+      }
       continue;
     }
+    const auto mem_size = BunMemSize(bundle_mem);
     for (auto &part : parts) {
       std::filesystem::path output_path = output_dir / part.path;
+      if (part.offset + part.size > mem_size) {
+        fprintf(stderr, "File \"%s\" at %u to %u exceeds storage %I64d.\n", output_path.string().c_str(), part.offset, part.offset + part.size, mem_size);
+        ++missed;
+        continue;
+      }
       if (!dump_file(output_path, bundle_mem + part.offset, part.size)) {
         fprintf(stderr, "Could not write file \"%s\"\n", output_path.string().c_str());
         ++missed;

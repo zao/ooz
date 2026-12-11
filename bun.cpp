@@ -1,6 +1,7 @@
 #include "bun.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cinttypes>
 #include <cstddef>
@@ -70,12 +71,22 @@ struct BunIndex {
     Bun *bun_;
     Vfs *vfs_;
     std::string bundle_root_;
-    BunMem index_mem_;
-    std::vector<bundle_info> bundle_infos_;
-    std::vector<file_info> file_infos_;
+    bool aux_high_;
+
+    struct SubIndex
+    {
+        BunMem index_mem_{};
+        std::vector<bundle_info> bundle_infos_;
+        std::vector<file_info> file_infos_;
+        uint32_t bundle_offset_;
+        uint32_t file_offset_;
+    };
+    SubIndex main_index_, aux_index_;
+
+    // Only in main index
     std::vector<path_rep_info> path_rep_infos_;
-    std::unordered_map<uint64_t, uint32_t> path_hash_to_file_info_;
-    BunMem inner_mem_;
+    std::unordered_map<uint64_t, int32_t> path_hash_to_file_info_;
+    BunMem inner_mem_{};
     HashAlgorithm hash_algorithm_;
     uint64_t hash_seed_;
 };
@@ -213,136 +224,177 @@ std::string hex_dump(size_t width, uint8_t const *p, size_t n) {
     return s;
 }
 
-BUN_DLL_PUBLIC BunIndex *BunIndexOpen(Bun *bun, Vfs *vfs, char const *root_dir) {
+BUN_DLL_PUBLIC BunIndex *BunIndexOpen(Bun *bun, Vfs *vfs, char const *root_dir, bool prefer_high) {
     auto idx = std::make_unique<BunIndex>();
     idx->bun_ = bun;
     idx->vfs_ = vfs;
     idx->bundle_root_ = vfs ? "Bundles2" : (root_dir + std::string("/Bundles2"));
+    idx->aux_high_ = prefer_high;
 
-    std::vector<uint8_t> index_bin_src;
-    if (!idx->read_file("_.index.bin", index_bin_src)) {
-        fprintf(stderr, "Could not read _.index.bin\n");
-        return nullptr;
-    }
-    auto index_bin_mem = BunDecompressBundleAlloc(bun, index_bin_src.data(), index_bin_src.size());
-    if (!index_bin_mem) {
-        fprintf(stderr, "Could not decompress _.index.bin\n");
-        return nullptr;
-    }
-    fprintf(stderr, "Index bundle decompressed, %" PRId64 " bytes\n", BunMemSize(index_bin_mem));
-    idx->index_mem_ = index_bin_mem;
+    struct IndexLoad
+    {
+        std::string file_name;
+        BunIndex::SubIndex& sub;
+        bool main = false;
+    };
 
-    uint32_t bundle_count;
-    reader r{idx->index_mem_, (size_t)BunMemSize(idx->index_mem_)};
-    r.read(bundle_count);
-    idx->bundle_infos_.reserve(bundle_count);
-    std::map<std::string, size_t> bundle_index_from_name;
-    for (size_t i = 0; i < bundle_count; ++i) {
-        bundle_info bi;
+    const char *low_filename = "_.index.low.bin";
+    auto indexLoads = std::array{
+        IndexLoad{"_.index.bin", idx->main_index_, true},
+        IndexLoad{prefer_high ? "_.index.high.bin" : low_filename, idx->aux_index_},
+    };
 
-        uint32_t name_length;
-        r.read(name_length);
+    uint32_t bundle_acc_{};
+    uint32_t file_acc_{};
+    for (auto &load : indexLoads) {
+        const uint8_t set_index = (uint8_t)(&load - indexLoads.data());
+        load.sub.bundle_offset_ = bundle_acc_;
+        load.sub.file_offset_ = file_acc_;
 
-        std::vector<char> name_buf(name_length);
-        r.read(name_buf);
-        bi.name_.assign(name_buf.begin(), name_buf.end());
-
-        r.read(bi.uncompressed_size_);
-
-        bundle_index_from_name[bi.name_] = i;
-
-        idx->bundle_infos_.push_back(bi);
-    }
-
-    std::map<std::string, size_t> bundle_name_to_bundle_index;
-
-    std::vector<std::vector<std::string>> bundled_filenames(idx->bundle_infos_.size());
-
-    using FilenameBundle = std::map<std::string, size_t>;
-    FilenameBundle filename_bundle;
-
-    std::map<size_t, std::vector<size_t>> bundle_file_seqs;
-    uint32_t file_count;
-    r.read(file_count);
-    for (size_t i = 0; i < file_count; ++i) {
-        file_info fi;
-
-        r.read(fi.path_hash_);
-        r.read(fi.bundle_index_);
-        r.read(fi.file_offset_);
-        r.read(fi.file_size_);
-
-        idx->path_hash_to_file_info_[fi.path_hash_] = (uint32_t)i;
-
-        bundle_file_seqs[fi.bundle_index_].push_back(i);
-
-        idx->file_infos_.push_back(fi);
-    }
-
-    fprintf(stderr, "Bundle count in index binary: %zu\n", idx->bundle_infos_.size());
-    // fprintf(stderr, "Bundle count in index text:   %zu\n", text_bundle_count);
-    fprintf(stderr, "File count in index binary: %zu\n", idx->file_infos_.size());
-    // fprintf(stderr, "File count in index text:   %zu\n", text_file_count);
-
-    uint32_t some_count;
-    r.read(some_count);
-
-    idx->path_rep_infos_.reserve(some_count);
-    for (size_t i = 0; i < some_count; ++i) {
-        path_rep_info si;
-        r.read(si.hash);
-        r.read(si.offset);
-        r.read(si.size);
-        r.read(si.recursive_size);
-        idx->path_rep_infos_.push_back(si);
-    }
-
-    auto inner_mem = BunDecompressBundleAlloc(idx->bun_, r.p_, r.n_);
-    idx->inner_mem_ = inner_mem;
-    fprintf(stderr, "Decompressed inner size: %" PRId64 "\n", BunMemSize(inner_mem));
-
-    idx->hash_algorithm_ = HashAlgorithm::Unknown;
-    idx->hash_seed_ = 0;
-    if (some_count) {
-        auto root_hash = idx->path_rep_infos_[0].hash;
-        switch (root_hash) {
-        case 0x07e47507b4a92e53:
-            idx->hash_algorithm_ = HashAlgorithm::FNV1A_3_11_2;
-            break;
-        default: {
-            // Recover seed from root hash via math wizardry
-            auto h = root_hash;
-            h ^= h >> 47;
-            h *= 0x5F7A0EA7E59B19BDULL;
-            h ^= h >> 47;
-            bool seed_validated = true;
-            for (int i = 1; i < idx->path_rep_infos_.size(); ++i) {
-                auto &ref = idx->path_rep_infos_[i];
-                auto results = generate_paths(inner_mem + ref.offset, ref.size);
-                if (!results.empty()) {
-                  auto &r = results[0];
-                  auto slash_pos = r.find_last_of('/');
-                  if (slash_pos != r.npos) {
-                    auto dir = r.substr(0, slash_pos);
-                    auto computed_hash = hash_path_3_21_2(dir, h);
-                    seed_validated = (computed_hash == ref.hash);
-                    break;
-                  }
+        std::vector<uint8_t> index_bin_src;
+        if (!idx->read_file(load.file_name.c_str(), index_bin_src)) {
+            fprintf(stderr, "Could not read %s\n", load.file_name.c_str());
+            if (load.main) {
+                return nullptr;
+            }
+            if (prefer_high) {
+                load.file_name = low_filename;
+                if (!idx->read_file(load.file_name.c_str(), index_bin_src)) {
+                    fprintf(stderr, "Could not read %s\n", load.file_name.c_str());
+                    continue;
                 }
+            } else {
+                continue;
             }
-            if (seed_validated) {
-                idx->hash_algorithm_ = HashAlgorithm::MurmurHash2A_3_21_2;
-                idx->hash_seed_ = h;
-                fprintf(stderr, "Hash seed: 0x%016" PRIx64 "\n", idx->hash_seed_);
-            }
-            break;
         }
+        auto index_bin_mem = BunDecompressBundleAlloc(bun, index_bin_src.data(), index_bin_src.size());
+        if (!index_bin_mem) {
+            fprintf(stderr, "Could not decompress %s\n", load.file_name.c_str());
+            return nullptr;
         }
-    }
 
-    if (idx->hash_algorithm_ == HashAlgorithm::Unknown) {
-        fprintf(stderr, "Could not detect path hash algorithm/seed\n");
-        return nullptr;
+        fprintf(stderr, "Index bundle \"%s\" decompressed, %" PRId64 " bytes\n", load.file_name.c_str(),
+                BunMemSize(index_bin_mem));
+        load.sub.index_mem_ = index_bin_mem;
+
+        uint32_t bundle_count;
+        reader r{load.sub.index_mem_, (size_t)BunMemSize(load.sub.index_mem_)};
+        r.read(bundle_count);
+        load.sub.bundle_infos_.reserve(bundle_count);
+        std::map<std::string, size_t> bundle_index_from_name;
+        for (size_t i = 0; i < bundle_count; ++i) {
+            bundle_info bi;
+
+            uint32_t name_length;
+            r.read(name_length);
+
+            std::vector<char> name_buf(name_length);
+            r.read(name_buf);
+            bi.name_.assign(name_buf.begin(), name_buf.end());
+
+            r.read(bi.uncompressed_size_);
+
+            bundle_index_from_name[bi.name_] = i;
+
+            load.sub.bundle_infos_.push_back(bi);
+        }
+
+        std::map<std::string, size_t> bundle_name_to_bundle_index;
+
+        std::vector<std::vector<std::string>> bundled_filenames(load.sub.bundle_infos_.size());
+
+        using FilenameBundle = std::map<std::string, size_t>;
+        FilenameBundle filename_bundle;
+
+        const uint32_t file_shift = load.sub.file_offset_;
+        uint32_t file_count;
+        r.read(file_count);
+        for (size_t i = 0; i < file_count; ++i) {
+            file_info fi;
+
+            r.read(fi.path_hash_);
+            r.read(fi.bundle_index_);
+            r.read(fi.file_offset_);
+            r.read(fi.file_size_);
+
+            idx->path_hash_to_file_info_[fi.path_hash_] = (int32_t)(file_shift + i);
+
+            load.sub.file_infos_.push_back(fi);
+        }
+
+        fprintf(stderr, "Bundle count in index binary: %zu\n", load.sub.bundle_infos_.size());
+        // fprintf(stderr, "Bundle count in index text:   %zu\n", text_bundle_count);
+        fprintf(stderr, "File count in index binary: %zu\n", load.sub.file_infos_.size());
+        // fprintf(stderr, "File count in index text:   %zu\n", text_file_count);
+
+        bundle_acc_ += (uint32_t)load.sub.bundle_infos_.size();
+        file_acc_ += (uint32_t)load.sub.file_infos_.size();
+
+        if (set_index > 0) {
+            continue;
+        }
+
+        // Main index only
+        uint32_t some_count;
+        r.read(some_count);
+
+        idx->path_rep_infos_.reserve(some_count);
+        for (size_t i = 0; i < some_count; ++i) {
+            path_rep_info si;
+            r.read(si.hash);
+            r.read(si.offset);
+            r.read(si.size);
+            r.read(si.recursive_size);
+            idx->path_rep_infos_.push_back(si);
+        }
+
+        auto inner_mem = BunDecompressBundleAlloc(idx->bun_, r.p_, r.n_);
+        idx->inner_mem_ = inner_mem;
+        fprintf(stderr, "Decompressed inner size: %" PRId64 "\n", BunMemSize(inner_mem));
+
+        idx->hash_algorithm_ = HashAlgorithm::Unknown;
+        idx->hash_seed_ = 0;
+        if (some_count) {
+            auto root_hash = idx->path_rep_infos_[0].hash;
+            switch (root_hash) {
+            case 0x07e47507b4a92e53:
+                idx->hash_algorithm_ = HashAlgorithm::FNV1A_3_11_2;
+                break;
+            default: {
+                // Recover seed from root hash via math wizardry
+                auto h = root_hash;
+                h ^= h >> 47;
+                h *= 0x5F7A0EA7E59B19BDULL;
+                h ^= h >> 47;
+                bool seed_validated = true;
+                for (int i = 1; i < idx->path_rep_infos_.size(); ++i) {
+                    auto &ref = idx->path_rep_infos_[i];
+                    auto results = generate_paths(inner_mem + ref.offset, ref.size);
+                    if (!results.empty()) {
+                        auto &r = results[0];
+                        auto slash_pos = r.find_last_of('/');
+                        if (slash_pos != r.npos) {
+                            auto dir = r.substr(0, slash_pos);
+                            auto computed_hash = hash_path_3_21_2(dir, h);
+                            seed_validated = (computed_hash == ref.hash);
+                            break;
+                        }
+                    }
+                }
+                if (seed_validated) {
+                    idx->hash_algorithm_ = HashAlgorithm::MurmurHash2A_3_21_2;
+                    idx->hash_seed_ = h;
+                    fprintf(stderr, "Hash seed: 0x%016" PRIx64 "\n", idx->hash_seed_);
+                }
+                break;
+            }
+            }
+        }
+
+        if (idx->hash_algorithm_ == HashAlgorithm::Unknown) {
+            fprintf(stderr, "Could not detect path hash algorithm/seed\n");
+            return nullptr;
+        }
     }
 
     return idx.release();
@@ -350,7 +402,8 @@ BUN_DLL_PUBLIC BunIndex *BunIndexOpen(Bun *bun, Vfs *vfs, char const *root_dir) 
 
 BUN_DLL_PUBLIC void BunIndexClose(BunIndex *idx) {
     if (idx) {
-        BunMemFree(idx->index_mem_);
+        BunMemFree(idx->aux_index_.index_mem_);
+        BunMemFree(idx->main_index_.index_mem_);
         BunMemFree(idx->inner_mem_);
     }
 }
@@ -378,13 +431,48 @@ BUN_DLL_PUBLIC int32_t BunIndexLookupFileByPath(BunIndex *idx, char const *path)
     return -1;
 }
 
+static bool DecomposeFileId(BunIndex const *idx, int32_t& file_id, BunIndex::SubIndex const *& sub) {
+    if (!idx || file_id < 0) {
+        return false;
+    }
+    const auto main_count = idx->main_index_.file_infos_.size();
+    if (file_id < main_count) {
+        sub = &idx->main_index_;
+        return true;
+    }
+    file_id -= (int32_t)main_count;
+    if (file_id < idx->aux_index_.file_infos_.size()) {
+        sub = &idx->aux_index_;
+        return true;
+    }
+    return false;
+}
+
+static bool DecomposeBundleId(BunIndex const *idx, int32_t &bundle_id, BunIndex::SubIndex const *&sub) {
+    if (!idx || bundle_id < 0) {
+        return false;
+    }
+    const auto main_count = idx->main_index_.bundle_infos_.size();
+    if (bundle_id < main_count) {
+        sub = &idx->main_index_;
+        return true;
+    }
+    bundle_id -= (int32_t)main_count;
+    if (bundle_id < idx->aux_index_.bundle_infos_.size()) {
+        sub = &idx->aux_index_;
+        return true;
+    }
+    return false;
+}
+
 BUN_DLL_PUBLIC BunMem BunIndexExtractFile(BunIndex *idx, int32_t file_id) {
-    if (!idx || file_id < 0 || file_id >= idx->file_infos_.size()) {
+    BunIndex::SubIndex const *sub{};
+    if (!DecomposeFileId(idx, file_id, sub)) {
         return nullptr;
     }
 
-    auto &fi = idx->file_infos_[file_id];
-    auto &bi = idx->bundle_infos_[fi.bundle_index_];
+    auto &fi = sub->file_infos_[file_id];
+    auto &bi = sub->bundle_infos_[fi.bundle_index_];
     std::filesystem::path bundle_path = idx->bundle_root_;
     bundle_path /= bi.name_ + ".bundle.bin";
 
@@ -398,11 +486,12 @@ BUN_DLL_PUBLIC BunMem BunIndexExtractFile(BunIndex *idx, int32_t file_id) {
 }
 
 BUN_DLL_PUBLIC BunMem BunIndexExtractBundle(BunIndex *idx, int32_t bundle_id) {
-    if (!idx || bundle_id < 0 || bundle_id >= idx->bundle_infos_.size()) {
+    BunIndex::SubIndex const *sub{};
+    if (!DecomposeBundleId(idx, bundle_id, sub)) {
         return nullptr;
     }
 
-    auto &bi = idx->bundle_infos_[bundle_id];
+    auto &bi = sub->bundle_infos_[bundle_id];
 
     std::string bundle_path = bi.name_ + ".bundle.bin";
 
@@ -415,20 +504,22 @@ BUN_DLL_PUBLIC BunMem BunIndexExtractBundle(BunIndex *idx, int32_t bundle_id) {
 
 BUN_DLL_PUBLIC int BunIndexBundleInfo(BunIndex const *idx, int32_t bundle_info_id, char const **name,
                                       uint32_t *uncompressed_size) {
-    if (!idx || bundle_info_id < 0 || bundle_info_id >= idx->bundle_infos_.size()) {
+    BunIndex::SubIndex const *sub{};
+    if (!DecomposeBundleId(idx, bundle_info_id, sub)) {
         return -1;
     }
-    auto &bi = idx->bundle_infos_[bundle_info_id];
+    auto &bi = sub->bundle_infos_[bundle_info_id];
     *name = bi.name_.c_str();
     *uncompressed_size = bi.uncompressed_size_;
     return 0;
 }
 
 BUN_DLL_PUBLIC int BunIndexBundleExistsOnDisk(BunIndex const *idx, int32_t bundle_info_id) {
-    if (!idx || bundle_info_id < 0 || bundle_info_id >= idx->bundle_infos_.size()) {
+    BunIndex::SubIndex const *sub{};
+    if (!DecomposeBundleId(idx, bundle_info_id, sub)) {
         return -1;
     }
-    auto &bi = idx->bundle_infos_[bundle_info_id];
+    auto &bi = sub->bundle_infos_[bundle_info_id];
     std::string bundle_path = idx->bundle_root_ + "/" + bi.name_ + ".bundle.bin";
     auto fh = idx->vfs_->open(idx->vfs_, bundle_path.c_str());
     bool exists = !!fh;
@@ -438,12 +529,14 @@ BUN_DLL_PUBLIC int BunIndexBundleExistsOnDisk(BunIndex const *idx, int32_t bundl
 
 BUN_DLL_PUBLIC int BunIndexFileInfo(BunIndex const *idx, int32_t file_info_id, uint64_t *path_hash,
                                     uint32_t *bundle_index, uint32_t *file_offset, uint32_t *file_size) {
-    if (!idx || file_info_id < 0 || file_info_id >= idx->file_infos_.size()) {
+    BunIndex::SubIndex const *sub{};
+    if (!DecomposeFileId(idx, file_info_id, sub)) {
         return -1;
     }
-    auto &fi = idx->file_infos_[file_info_id];
+    const auto bundle_offset = (int32_t)sub->bundle_offset_;
+    auto &fi = sub->file_infos_[file_info_id];
     *path_hash = fi.path_hash_;
-    *bundle_index = fi.bundle_index_;
+    *bundle_index = fi.bundle_index_ + bundle_offset;
     *file_offset = fi.file_offset_;
     *file_size = fi.file_size_;
     return 0;
@@ -480,52 +573,60 @@ BUN_DLL_PUBLIC int32_t BunIndexBundleCount(BunIndex *idx) {
     if (!idx) {
         return -1;
     }
-    return static_cast<int32_t>(idx->bundle_infos_.size());
+    return static_cast<int32_t>(idx->main_index_.bundle_infos_.size() + idx->aux_index_.bundle_infos_.size());
 }
 
 BUN_DLL_PUBLIC int32_t BunIndexBundleIdByName(BunIndex *idx, char const *name) {
     if (!idx) {
         return -1;
     }
-    for (size_t i = 0; i < idx->bundle_infos_.size(); ++i) {
-        if (idx->bundle_infos_[i].name_ == name) {
-            return static_cast<int32_t>(i);
+
+    BunIndex::SubIndex *sets[] = {&idx->main_index_, &idx->aux_index_};
+    for (auto set : sets) {
+        for (size_t i = 0; i < set->bundle_infos_.size(); ++i) {
+            if (set->bundle_infos_[i].name_ == name) {
+                return static_cast<int32_t>(set->bundle_offset_ + i);
+            }
         }
     }
     return -1;
 }
 
 BUN_DLL_PUBLIC int32_t BunIndexBundleFileCount(BunIndex *idx, int32_t bundle_id) {
-    if (!idx || bundle_id < 0 || bundle_id >= idx->bundle_infos_.size()) {
+    BunIndex::SubIndex const *sub{};
+    if (!DecomposeBundleId(idx, bundle_id, sub)) {
         return -1;
     }
-    auto count = std::count_if(idx->file_infos_.begin(), idx->file_infos_.end(),
+    auto count = std::count_if(sub->file_infos_.begin(), sub->file_infos_.end(),
                                [&](file_info const &fi) { return fi.bundle_index_ == bundle_id; });
     return static_cast<uint32_t>(count);
 }
 
 BUN_DLL_PUBLIC BunMem BunIndexBundleName(BunIndex *idx, int32_t bundle_id) {
-    if (!idx || bundle_id < 0 || bundle_id >= idx->bundle_infos_.size()) {
+    BunIndex::SubIndex const *sub{};
+    if (!DecomposeBundleId(idx, bundle_id, sub)) {
         return nullptr;
     }
-    auto &bi = idx->bundle_infos_[bundle_id];
+    auto &bi = sub->bundle_infos_[bundle_id];
     auto &name = bi.name_;
     BunMem ret = BunMemAlloc(name.size() + 1);
     memcpy(ret, name.c_str(), name.size() + 1);
     return ret;
 }
 
-static file_info const *find_file_in_index(BunIndex *idx, int32_t bundle_id, int32_t file_id) {
-    if (!idx || bundle_id < 0 || bundle_id >= idx->bundle_infos_.size()) {
+// bundle_id is main/aux, file_slot is bundle-local
+static file_info const *find_file_in_index(BunIndex *idx, int32_t bundle_id, int32_t file_slot) {
+    BunIndex::SubIndex const *sub{};
+    if (!DecomposeBundleId(idx, bundle_id, sub)) {
         return nullptr;
     }
-    if (file_id < 0) {
+    if (file_slot < 0) {
         return nullptr;
     }
     size_t bundle_matches = 0;
-    for (auto &fi : idx->file_infos_) {
+    for (auto &fi : sub->file_infos_) {
         if (fi.bundle_index_ == bundle_id) {
-            if (bundle_matches == file_id) {
+            if (bundle_matches == file_slot) {
                 return &fi;
             }
             ++bundle_matches;
@@ -534,15 +635,15 @@ static file_info const *find_file_in_index(BunIndex *idx, int32_t bundle_id, int
     return nullptr;
 }
 
-int32_t BunIndexBundleFileOffset(BunIndex *idx, int32_t bundle_id, int32_t file_id) {
-    if (auto *fi = find_file_in_index(idx, bundle_id, file_id)) {
+int32_t BunIndexBundleFileOffset(BunIndex *idx, int32_t bundle_id, int32_t file_slot) {
+    if (auto *fi = find_file_in_index(idx, bundle_id, file_slot)) {
         return fi->file_offset_;
     }
     return -1;
 }
 
-int32_t BunIndexBundleFileSize(BunIndex *idx, int32_t bundle_id, int32_t file_id) {
-    if (auto *fi = find_file_in_index(idx, bundle_id, file_id)) {
+int32_t BunIndexBundleFileSize(BunIndex *idx, int32_t bundle_id, int32_t file_slot) {
+    if (auto *fi = find_file_in_index(idx, bundle_id, file_slot)) {
         return fi->file_size_;
     }
     return -1;
