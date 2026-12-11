@@ -53,7 +53,7 @@ extern "C" {
 	BUN_DLL_PUBLIC Bun* BunNew(char const* decompressor_path, char const* decompressor_export);
 	BUN_DLL_PUBLIC void BunDelete(Bun* bun);
 
-	BUN_DLL_PUBLIC BunIndex* BunIndexOpen(Bun* bun, Vfs* vfs, char const* bundle_dir);
+	BUN_DLL_PUBLIC BunIndex* BunIndexOpen(Bun* bun, Vfs* vfs, char const* bundle_dir, bool prefer_high);
 	BUN_DLL_PUBLIC void BunIndexClose(BunIndex* idx);
 
 	BUN_DLL_PUBLIC int32_t BunIndexLookupFileByPath(BunIndex* idx, char const* path);
@@ -76,9 +76,9 @@ extern "C" {
 	BUN_DLL_PUBLIC BunMem BunIndexBundleName(BunIndex* idx, int32_t bundle_id);
 	BUN_DLL_PUBLIC int BunIndexBundleExistsOnDisk(BunIndex const *idx, int32_t bundle_info_id);
 
-
-	BUN_DLL_PUBLIC int32_t BunIndexBundleFileOffset(BunIndex* idx, int32_t bundle_id, int32_t file_id);
-	BUN_DLL_PUBLIC int32_t BunIndexBundleFileSize(BunIndex* idx, int32_t bundle_id, int32_t file_id);
+	// file_slot is bundle-local
+	BUN_DLL_PUBLIC int32_t BunIndexBundleFileOffset(BunIndex* idx, int32_t bundle_id, int32_t file_slot);
+	BUN_DLL_PUBLIC int32_t BunIndexBundleFileSize(BunIndex* idx, int32_t bundle_id, int32_t file_slot);
 
 	/* The BunDecompress family of functions decompresses either individual raw blocks or a full PoE bundle file.
 	* They can either decompress into an user-supplied buffer of sufficient size or allocate a buffer for the caller.
